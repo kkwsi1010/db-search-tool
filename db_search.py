@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 import threading
 import json
 import os
@@ -8,11 +8,22 @@ import sys
 import time
 from cryptography.fernet import Fernet
 
-VERSION = '1.2.0'
+VERSION = '1.2.2'
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _set_app_user_model_id():
+    """작업 표시줄이 pythonw 아이콘 대신 창 아이콘을 쓰도록 App ID를 지정한다."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('DogenSoft.DBSearch')
+    except Exception:
+        pass
 
 
 def resource_path(name):
@@ -69,6 +80,58 @@ def _decrypt(token: bytes) -> dict:
 
 # ── 설정 관리 ──────────────────────────────────────────────
 
+DBLCLICK_ACTIONS = [
+    ('select_query', 'SELECT 쿼리 복사'),
+    ('count_query', 'COUNT 쿼리 복사'),
+    ('table_name', '테이블명 복사'),
+    ('column_name', '컬럼명 복사'),
+    ('cell_value', '클릭한 셀 값 복사'),
+]
+DBLCLICK_LABELS = dict(DBLCLICK_ACTIONS)
+DBLCLICK_KEYS = {label: key for key, label in DBLCLICK_ACTIONS}
+
+TAB_KEY_SCHEMES = [
+    ('ide', 'IDE 방식 (Ctrl+Tab)'),
+    ('tmux', 'tmux 방식 (프리픽스 후 키)'),
+]
+TAB_KEY_LABELS = dict(TAB_KEY_SCHEMES)
+TAB_KEY_KEYS = {label: key for key, label in TAB_KEY_SCHEMES}
+
+TMUX_PREFIXES = [
+    ('<Control-b>', 'Ctrl+B'),
+    ('<Control-a>', 'Ctrl+A'),
+    ('<Control-q>', 'Ctrl+Q'),
+    ('<Control-space>', 'Ctrl+Space'),
+]
+TMUX_PREFIX_LABELS = dict(TMUX_PREFIXES)
+TMUX_PREFIX_KEYS = {label: key for key, label in TMUX_PREFIXES}
+
+SEARCH_KEYS = [
+    ('<Return>', 'Enter'),
+    ('<Control-Return>', 'Ctrl+Enter'),
+    ('<F5>', 'F5'),
+]
+SEARCH_KEY_LABELS = dict(SEARCH_KEYS)
+SEARCH_KEY_KEYS = {label: key for key, label in SEARCH_KEYS}
+
+STOP_KEYS = [
+    ('<Escape>', 'Esc'),
+    ('<F6>', 'F6'),
+    ('<Control-period>', 'Ctrl+.'),
+]
+STOP_KEY_LABELS = dict(STOP_KEYS)
+STOP_KEY_KEYS = {label: key for key, label in STOP_KEYS}
+
+TOAST_ALPHA = 0.9  # 복사 알림 팝업 불투명도 (1.0 = 완전 불투명)
+
+DEFAULT_PREFERENCES = {
+    'dblclick_action': 'select_query',
+    'tab_keys': 'ide',
+    'tmux_prefix': '<Control-b>',
+    'search_key': '<Return>',
+    'stop_key': '<Escape>',
+}
+
 DEFAULT_CONFIG = {
     'databases': [
         {
@@ -95,7 +158,8 @@ DEFAULT_CONFIG = {
             'password': '',
             'oracle_sid': False,
         },
-    ]
+    ],
+    'preferences': dict(DEFAULT_PREFERENCES),
 }
 
 
@@ -122,11 +186,27 @@ def normalize_config(cfg):
         except (TypeError, ValueError):
             db['port'] = 0
         db['oracle_sid'] = bool(db.get('oracle_sid'))
+        # 고급 설정에서 고른 검색 테이블 [[스키마, 테이블], ...]. 비어 있으면 전체 테이블을 검색한다
+        db['search_tables'] = [list(t) for t in db.get('search_tables') or []
+                               if isinstance(t, (list, tuple)) and len(t) == 2]
         if not old_has_auth:
             if db.get('type') == 'mssql' and not db.get('user'):
                 db['auth'] = 'windows'
             else:
                 db['auth'] = 'userpass'
+    prefs = cfg.setdefault('preferences', {})
+    for key, val in DEFAULT_PREFERENCES.items():
+        prefs.setdefault(key, val)
+    if prefs['dblclick_action'] not in DBLCLICK_LABELS:
+        prefs['dblclick_action'] = DEFAULT_PREFERENCES['dblclick_action']
+    if prefs['tab_keys'] not in TAB_KEY_LABELS:
+        prefs['tab_keys'] = DEFAULT_PREFERENCES['tab_keys']
+    if prefs['tmux_prefix'] not in TMUX_PREFIX_LABELS:
+        prefs['tmux_prefix'] = DEFAULT_PREFERENCES['tmux_prefix']
+    if prefs['search_key'] not in SEARCH_KEY_LABELS:
+        prefs['search_key'] = DEFAULT_PREFERENCES['search_key']
+    if prefs['stop_key'] not in STOP_KEY_LABELS:
+        prefs['stop_key'] = DEFAULT_PREFERENCES['stop_key']
     return cfg
 
 
@@ -338,22 +418,131 @@ def escape_sql(value):
     return value.replace("'", "''")
 
 
+# 검색 대상 컬럼 조회 [(스키마, 테이블, 컬럼), ...].
+# 검색과 고급 설정(테이블 선택 창)이 같은 목록을 보도록 드라이버별 조회를 여기 한곳에 둔다.
+# 창에서 따로 테이블 목록을 읽으면 시스템 스키마 제외 조건이 어긋나 고른 테이블이 검색에서 빠질 수 있다.
+
+def columns_mssql(cursor, cfg):
+    cursor.execute("""
+        SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE DATA_TYPE IN (
+            'char','nchar','varchar','nvarchar','text','ntext',
+            'int','bigint','smallint','tinyint',
+            'numeric','decimal','float','real'
+        )
+        AND TABLE_SCHEMA NOT IN ('sys','INFORMATION_SCHEMA')
+        ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
+    """)
+    return cursor.fetchall()
+
+
+def columns_mysql(cursor, cfg):
+    cursor.execute("""
+        SELECT table_schema, table_name, column_name FROM information_schema.columns
+        WHERE table_schema = %s
+          AND data_type IN ('char','varchar','tinytext','text','mediumtext','longtext',
+                            'int','bigint','smallint','mediumint','tinyint','decimal','numeric','float','double',
+                            'date','datetime','timestamp','year')
+        ORDER BY table_schema, table_name, column_name
+    """, (cfg['database'],))
+    return cursor.fetchall()
+
+
+def columns_sqlite(cursor, cfg):
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    tables = [r[0] for r in cursor.fetchall()]
+    columns = []
+    for t in tables:
+        cursor.execute(f'PRAGMA table_info("{t}")')
+        for row in cursor.fetchall():
+            columns.append(('main', t, row[1]))
+    return columns
+
+
+def columns_oracle(cursor, cfg):
+    cursor.execute("""
+        SELECT OWNER, TABLE_NAME, COLUMN_NAME
+        FROM ALL_TAB_COLUMNS
+        WHERE DATA_TYPE IN (
+            'CHAR','VARCHAR2','NCHAR','NVARCHAR2','CLOB','NCLOB',
+            'NUMBER','FLOAT','BINARY_FLOAT','BINARY_DOUBLE','INTEGER',
+            'DATE','TIMESTAMP(6)','TIMESTAMP(0)','TIMESTAMP'
+        )
+        AND OWNER NOT IN (
+            'SYS','SYSTEM','XDB','MDSYS','CTXSYS','OUTLN','APPQOSSYS',
+            'DBSNMP','GSMADMIN_INTERNAL','OJVMSYS','OLAPSYS','ORDDATA',
+            'ORDPLUGINS','ORDSYS','SI_INFORMTN_SCHEMA','WMSYS','LBACSYS',
+            'AUDSYS','REMOTE_SCHEDULER_AGENT','GSMUSER','GSMCATUSER',
+            'SYSBACKUP','SYSDG','SYSKM','SYSRAC','XS$NULL','DIP',
+            'ANONYMOUS','ORACLE_OCM','PUBLIC','FLOWS_FILES',
+            'APEX_PUBLIC_USER','APEX_REST_PUBLIC_USER','APEX_LISTENER',
+            'HR','SCOTT','PDBADMIN','DVF','DVSYS','GGSYS','MDDATA',
+            'CTXAPP','EXFSYS','OWBSYS'
+        )
+        AND OWNER NOT LIKE 'APEX_%'
+        AND OWNER NOT LIKE 'GG_%'
+        ORDER BY OWNER, TABLE_NAME, COLUMN_NAME
+    """)
+    return cursor.fetchall()
+
+
+def columns_pg(cursor, cfg):
+    cursor.execute("""
+        SELECT table_schema, table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema NOT IN ('pg_catalog','information_schema')
+          AND data_type IN (
+              'character varying','text','character',
+              'timestamp without time zone','timestamp with time zone',
+              'date','integer','bigint','smallint','numeric','real','double precision'
+          )
+        ORDER BY table_schema, table_name, column_name
+    """)
+    return cursor.fetchall()
+
+
+def filter_columns(cfg, columns):
+    """고급 설정에서 고른 테이블이 있으면 그 테이블의 컬럼만 남긴다. 고른 것이 없으면 전체."""
+    picked = {tuple(t) for t in cfg.get('search_tables') or []}
+    if not picked:
+        return columns
+    kept = [c for c in columns if (c[0], c[1]) in picked]
+    if not kept:
+        # 그냥 돌리면 '검색 완료, 결과 0건' 으로 끝나 값이 없다고 오해하므로 오류로 알린다
+        raise Exception('고급 설정에서 선택한 테이블이 이 DB에 없습니다. 고급 설정에서 테이블을 다시 선택하세요.')
+    return kept
+
+
+def list_search_tables(cfg):
+    """검색 대상 테이블 [(스키마, 테이블, 검색 컬럼 수)]. 검색과 같은 컬럼 조회를 쓴다."""
+    db_type = cfg.get('type')
+    if db_type == 'sqlite' and not os.path.exists(cfg['database']):
+        # sqlite3.connect 는 없는 파일을 빈 DB로 새로 만들어 버리므로 먼저 막는다
+        raise Exception(f"DB 파일을 찾을 수 없습니다: {cfg['database']}")
+    # 모르는 드라이버는 PostgreSQL 로 본다(SearchTab._start_search 의 마지막 else 와 같게)
+    connect, columns_of = {
+        'mssql': (connect_mssql, columns_mssql),
+        'oracle': (connect_oracle, columns_oracle),
+        'mysql': (connect_mysql, columns_mysql),
+        'sqlite': (connect_sqlite, columns_sqlite),
+    }.get(db_type, (connect_pg, columns_pg))
+    conn = connect(cfg)
+    try:
+        columns = columns_of(conn.cursor(), cfg)
+    finally:
+        conn.close()
+    counts = {}
+    for schema, table, _ in columns:
+        counts[(schema, table)] = counts.get((schema, table), 0) + 1
+    return [(schema, table, n) for (schema, table), n in counts.items()]
+
+
 def search_mssql(cfg, search_value, on_progress, on_found, on_done, on_error, stop_flag):
     try:
         conn = connect_mssql(cfg)
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
-            FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE DATA_TYPE IN (
-                'char','nchar','varchar','nvarchar','text','ntext',
-                'int','bigint','smallint','tinyint',
-                'numeric','decimal','float','real'
-            )
-            AND TABLE_SCHEMA NOT IN ('sys','INFORMATION_SCHEMA')
-            ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
-        """)
-        columns = cursor.fetchall()
+        columns = filter_columns(cfg, columns_mssql(cursor, cfg))
         total = len(columns)
         start_time = time.time()
         safe = escape_sql(search_value)
@@ -388,15 +577,7 @@ def search_mysql(cfg, search_value, on_progress, on_found, on_done, on_error, st
     try:
         conn = connect_mysql(cfg)
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT table_schema, table_name, column_name FROM information_schema.columns
-            WHERE table_schema = %s
-              AND data_type IN ('char','varchar','tinytext','text','mediumtext','longtext',
-                                'int','bigint','smallint','mediumint','tinyint','decimal','numeric','float','double',
-                                'date','datetime','timestamp','year')
-            ORDER BY table_schema, table_name, column_name
-        """, (cfg['database'],))
-        columns = cursor.fetchall()
+        columns = filter_columns(cfg, columns_mysql(cursor, cfg))
         total = len(columns)
         start_time = time.time()
         safe = escape_sql(search_value)
@@ -431,13 +612,7 @@ def search_sqlite(cfg, search_value, on_progress, on_found, on_done, on_error, s
     try:
         conn = connect_sqlite(cfg)
         cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        tables = [r[0] for r in cur.fetchall()]
-        columns = []
-        for t in tables:
-            cur.execute(f'PRAGMA table_info("{t}")')
-            for row in cur.fetchall():
-                columns.append(('main', t, row[1]))
+        columns = filter_columns(cfg, columns_sqlite(cur, cfg))
         total = len(columns)
         start_time = time.time()
 
@@ -471,30 +646,7 @@ def search_oracle(cfg, search_value, on_progress, on_found, on_done, on_error, s
     try:
         conn = connect_oracle(cfg)
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT OWNER, TABLE_NAME, COLUMN_NAME
-            FROM ALL_TAB_COLUMNS
-            WHERE DATA_TYPE IN (
-                'CHAR','VARCHAR2','NCHAR','NVARCHAR2','CLOB','NCLOB',
-                'NUMBER','FLOAT','BINARY_FLOAT','BINARY_DOUBLE','INTEGER',
-                'DATE','TIMESTAMP(6)','TIMESTAMP(0)','TIMESTAMP'
-            )
-            AND OWNER NOT IN (
-                'SYS','SYSTEM','XDB','MDSYS','CTXSYS','OUTLN','APPQOSSYS',
-                'DBSNMP','GSMADMIN_INTERNAL','OJVMSYS','OLAPSYS','ORDDATA',
-                'ORDPLUGINS','ORDSYS','SI_INFORMTN_SCHEMA','WMSYS','LBACSYS',
-                'AUDSYS','REMOTE_SCHEDULER_AGENT','GSMUSER','GSMCATUSER',
-                'SYSBACKUP','SYSDG','SYSKM','SYSRAC','XS$NULL','DIP',
-                'ANONYMOUS','ORACLE_OCM','PUBLIC','FLOWS_FILES',
-                'APEX_PUBLIC_USER','APEX_REST_PUBLIC_USER','APEX_LISTENER',
-                'HR','SCOTT','PDBADMIN','DVF','DVSYS','GGSYS','MDDATA',
-                'CTXAPP','EXFSYS','OWBSYS'
-            )
-            AND OWNER NOT LIKE 'APEX_%'
-            AND OWNER NOT LIKE 'GG_%'
-            ORDER BY OWNER, TABLE_NAME, COLUMN_NAME
-        """)
-        columns = cursor.fetchall()
+        columns = filter_columns(cfg, columns_oracle(cursor, cfg))
         total = len(columns)
         start_time = time.time()
         pattern = f'%{search_value}%'
@@ -529,18 +681,7 @@ def search_pg(cfg, search_value, on_progress, on_found, on_done, on_error, stop_
     try:
         conn = connect_pg(cfg)
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT table_schema, table_name, column_name
-            FROM information_schema.columns
-            WHERE table_schema NOT IN ('pg_catalog','information_schema')
-              AND data_type IN (
-                  'character varying','text','character',
-                  'timestamp without time zone','timestamp with time zone',
-                  'date','integer','bigint','smallint','numeric','real','double precision'
-              )
-            ORDER BY table_schema, table_name, column_name
-        """)
-        columns = cursor.fetchall()
+        columns = filter_columns(cfg, columns_pg(cursor, cfg))
         total = len(columns)
         start_time = time.time()
         safe_value = escape_sql(search_value)
@@ -633,7 +774,7 @@ class SettingsDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title('DB 연결 설정')
-        self.win.geometry('880x560')
+        self.win.geometry('880x680')
         self.win.configure(bg='#f0f2f5')
         self.win.transient(parent)
         self.win.grab_set()
@@ -717,6 +858,68 @@ class SettingsDialog:
         for key in ('host', 'port', 'database'):
             self.field_vars[key].trace_add('write', self._on_field_changed)
         self.field_vars['url'].trace_add('write', self._on_url_changed)
+
+        pref_frame = tk.LabelFrame(self.win, text='동작', bg='#ffffff',
+                                   font=('Segoe UI', 9), fg='#6b7280', padx=14, pady=8)
+        pref_frame.pack(fill='x', padx=12, pady=(10, 0))
+
+        prefs = self.config['preferences']
+
+        row1 = tk.Frame(pref_frame, bg='#ffffff')
+        row1.pack(fill='x', pady=2)
+        tk.Label(row1, text='결과 행 더블클릭', bg='#ffffff', font=('Segoe UI', 9),
+                 fg='#374151', width=16, anchor='w').pack(side='left')
+        self.dblclick_var = tk.StringVar(value=DBLCLICK_LABELS[prefs['dblclick_action']])
+        ttk.Combobox(row1, textvariable=self.dblclick_var, state='readonly',
+                     values=[label for _, label in DBLCLICK_ACTIONS],
+                     font=('Segoe UI', 9), width=26).pack(side='left')
+        tk.Label(row1, text='우클릭 메뉴에는 모든 복사 항목이 그대로 표시됩니다',
+                 bg='#ffffff', font=('Segoe UI', 8), fg='#9ca3af').pack(side='left', padx=(10, 0))
+
+        row2 = tk.Frame(pref_frame, bg='#ffffff')
+        row2.pack(fill='x', pady=2)
+        tk.Label(row2, text='탭 이동 단축키', bg='#ffffff', font=('Segoe UI', 9),
+                 fg='#374151', width=16, anchor='w').pack(side='left')
+        self.tabkey_var = tk.StringVar(value=TAB_KEY_LABELS[prefs['tab_keys']])
+        tabkey_combo = ttk.Combobox(row2, textvariable=self.tabkey_var, state='readonly',
+                                    values=[label for _, label in TAB_KEY_SCHEMES],
+                                    font=('Segoe UI', 9), width=26)
+        tabkey_combo.pack(side='left')
+        tabkey_combo.bind('<<ComboboxSelected>>', self._on_tabkey_changed)
+        self.tabkey_hint = tk.Label(row2, text='', bg='#ffffff', font=('Segoe UI', 8), fg='#9ca3af')
+        self.tabkey_hint.pack(side='left', padx=(10, 0))
+
+        row3 = tk.Frame(pref_frame, bg='#ffffff')
+        row3.pack(fill='x', pady=2)
+        tk.Label(row3, text='tmux 프리픽스', bg='#ffffff', font=('Segoe UI', 9),
+                 fg='#374151', width=16, anchor='w').pack(side='left')
+        self.tmux_var = tk.StringVar(value=TMUX_PREFIX_LABELS[prefs['tmux_prefix']])
+        self.tmux_combo = ttk.Combobox(row3, textvariable=self.tmux_var, state='readonly',
+                                       values=[label for _, label in TMUX_PREFIXES],
+                                       font=('Segoe UI', 9), width=26)
+        self.tmux_combo.pack(side='left')
+        tk.Label(row3, text='프리픽스 후 1~9 탭 이동, n 다음, p 이전, c 새 탭, x 닫기, 쉼표 이름 변경',
+                 bg='#ffffff', font=('Segoe UI', 8), fg='#9ca3af').pack(side='left', padx=(10, 0))
+
+        row4 = tk.Frame(pref_frame, bg='#ffffff')
+        row4.pack(fill='x', pady=2)
+        tk.Label(row4, text='검색 실행', bg='#ffffff', font=('Segoe UI', 9),
+                 fg='#374151', width=16, anchor='w').pack(side='left')
+        self.searchkey_var = tk.StringVar(value=SEARCH_KEY_LABELS[prefs['search_key']])
+        ttk.Combobox(row4, textvariable=self.searchkey_var, state='readonly',
+                     values=[label for _, label in SEARCH_KEYS],
+                     font=('Segoe UI', 9), width=26).pack(side='left')
+
+        row5 = tk.Frame(pref_frame, bg='#ffffff')
+        row5.pack(fill='x', pady=2)
+        tk.Label(row5, text='검색 중단', bg='#ffffff', font=('Segoe UI', 9),
+                 fg='#374151', width=16, anchor='w').pack(side='left')
+        self.stopkey_var = tk.StringVar(value=STOP_KEY_LABELS[prefs['stop_key']])
+        ttk.Combobox(row5, textvariable=self.stopkey_var, state='readonly',
+                     values=[label for _, label in STOP_KEYS],
+                     font=('Segoe UI', 9), width=26).pack(side='left')
+
+        self._on_tabkey_changed()
 
         bottom = tk.Frame(self.win, bg='#f0f2f5')
         bottom.pack(fill='x', padx=12, pady=12)
@@ -1039,55 +1242,271 @@ class SettingsDialog:
         self.test_status.config(text='연결 실패', fg='#dc2626')
         show_copyable_error(self.win, '연결 실패', msg)
 
+    def _on_tabkey_changed(self, event=None):
+        scheme = TAB_KEY_KEYS.get(self.tabkey_var.get(), 'ide')
+        if scheme == 'tmux':
+            self.tmux_combo.config(state='readonly')
+            self.tabkey_hint.config(text='')
+        else:
+            self.tmux_combo.config(state='disabled')
+            self.tabkey_hint.config(text='Ctrl+Tab 다음, Ctrl+Shift+Tab 이전, Ctrl+1~9 직접 이동')
+
     def _save(self):
         self._save_current_fields()
+        prefs = self.config['preferences']
+        prefs['dblclick_action'] = DBLCLICK_KEYS.get(
+            self.dblclick_var.get(), DEFAULT_PREFERENCES['dblclick_action'])
+        prefs['tab_keys'] = TAB_KEY_KEYS.get(
+            self.tabkey_var.get(), DEFAULT_PREFERENCES['tab_keys'])
+        prefs['tmux_prefix'] = TMUX_PREFIX_KEYS.get(
+            self.tmux_var.get(), DEFAULT_PREFERENCES['tmux_prefix'])
+        prefs['search_key'] = SEARCH_KEY_KEYS.get(
+            self.searchkey_var.get(), DEFAULT_PREFERENCES['search_key'])
+        prefs['stop_key'] = STOP_KEY_KEYS.get(
+            self.stopkey_var.get(), DEFAULT_PREFERENCES['stop_key'])
         save_config(self.config)
         self.on_save(self.config)
         self.win.destroy()
 
 
+# ── 고급 설정: 검색할 테이블 선택 ──────────────────────────────
+
+def _checkbox_images(master):
+    """트리 행의 체크 상자 그림 (해제, 선택). 글자 기호는 글꼴마다 모양이 달라 직접 그린다."""
+    size = 13
+    off = tk.PhotoImage(master=master, width=size, height=size)
+    off.put('#9ca3af', to=(0, 0, size, size))
+    off.put('#ffffff', to=(1, 1, size - 1, size - 1))
+    on = tk.PhotoImage(master=master, width=size, height=size)
+    on.put('#2563eb', to=(0, 0, size, size))
+    for x, y in ((3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4)):
+        on.put('#ffffff', to=(x, y, x + 1, y + 2))
+    return off, on
+
+
+class TableSelectDialog:
+    """고급 설정. 검색할 테이블을 고른다. 아무것도 고르지 않으면 전체 테이블을 검색한다."""
+
+    def __init__(self, parent, db, on_save):
+        self.db = db                # app.config 안의 DB 항목. 저장 시 search_tables 만 바꾼다
+        self.on_save = on_save
+        self.items = []             # [(스키마, 테이블, 검색 컬럼 수)] DB에서 읽은 순서
+        self.checked = {tuple(t) for t in db.get('search_tables') or []}
+        self.missing_note = ''
+        self._refill_job = None
+
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"고급 설정 ({db['label']})")
+        self.win.geometry('680x560')
+        self.win.minsize(520, 360)
+        self.win.configure(bg='#f0f2f5')
+        self.win.transient(parent)
+        self.win.grab_set()
+
+        self.img_off, self.img_on = _checkbox_images(self.win)
+        self._build_ui()
+        self._load()
+
+    def _build_ui(self):
+        head = tk.Frame(self.win, bg='#f0f2f5')
+        head.pack(fill='x', padx=12, pady=(12, 0))
+        tk.Label(head, text='검색할 테이블', bg='#f0f2f5',
+                 font=('Segoe UI', 10, 'bold'), fg='#374151').pack(side='left')
+        tk.Label(head, text='선택한 테이블만 검색합니다. 선택이 없으면 전체 테이블을 검색합니다.',
+                 bg='#f0f2f5', font=('Segoe UI', 8), fg='#9ca3af').pack(side='left', padx=(10, 0))
+
+        bar = tk.Frame(self.win, bg='#f0f2f5')
+        bar.pack(fill='x', padx=12, pady=(8, 0))
+        tk.Label(bar, text='찾기', bg='#f0f2f5', font=('Segoe UI', 9), fg='#374151').pack(side='left')
+        self.find_var = tk.StringVar()
+        self.find_var.trace_add('write', self._schedule_refill)
+        find_entry = tk.Entry(bar, textvariable=self.find_var, font=('Segoe UI', 9), width=28)
+        find_entry.pack(side='left', padx=(6, 10))
+        self.only_checked_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(bar, text='선택한 항목만 표시', variable=self.only_checked_var, command=self._refill,
+                       bg='#f0f2f5', activebackground='#f0f2f5', font=('Segoe UI', 9)).pack(side='left')
+        # 전체 선택·해제는 지금 목록에 표시된 행에만 적용한다(찾기로 좁힌 뒤 한 번에 고르는 용도)
+        none_border, _ = bordered_button(bar, '전체 해제', lambda: self._set_shown(False), '#6b7280', bg='#f0f2f5')
+        none_border.pack(side='right')
+        all_border, _ = bordered_button(bar, '전체 선택', lambda: self._set_shown(True), '#2563eb', bg='#f0f2f5')
+        all_border.pack(side='right', padx=(0, 6))
+
+        table_frame = tk.Frame(self.win, bg='#f0f2f5')
+        table_frame.pack(fill='both', expand=True, padx=12, pady=(8, 0))
+        self.tree = ttk.Treeview(table_frame, columns=('schema', 'table', 'cols'),
+                                 show='tree headings', selectmode='browse')
+        self.tree.heading('#0', text='선택')
+        self.tree.heading('schema', text='Schema')
+        self.tree.heading('table', text='Table')
+        self.tree.heading('cols', text='Columns')
+        self.tree.column('#0', width=48, stretch=False)
+        self.tree.column('schema', width=140)
+        self.tree.column('table', width=320)
+        self.tree.column('cols', width=80, anchor='e', stretch=False)
+        scrollbar = ttk.Scrollbar(table_frame, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y')
+        self.tree.bind('<Button-1>', self._on_click)
+        self.tree.bind('<space>', self._on_space)
+
+        bottom = tk.Frame(self.win, bg='#f0f2f5')
+        bottom.pack(fill='x', padx=12, pady=12)
+        self.status = tk.Label(bottom, text='테이블 목록 조회 중...', bg='#f0f2f5',
+                               font=('Segoe UI', 9), fg='#6b7280', anchor='w', justify='left')
+        self.status.pack(side='left', fill='x', expand=True)
+        # 저장은 목록을 읽은 뒤에만 켠다. 읽기 전이나 실패 후에 저장하면 선택이 비어 전체 검색으로 바뀐다
+        save_border, self.save_btn = bordered_button(bottom, '저장', self._save, '#2563eb', bg='#f0f2f5',
+                                                     font=('Segoe UI', 10), bold=True, state='disabled')
+        save_border.pack(side='right', padx=(8, 0))
+        cancel_border, _ = bordered_button(bottom, '취소', self.win.destroy, '#6b7280', bg='#f0f2f5',
+                                            font=('Segoe UI', 10))
+        cancel_border.pack(side='right')
+        find_entry.focus_set()
+
+    def _load(self):
+        cfg = dict(self.db)
+
+        def worker():
+            try:
+                result = ('ok', list_search_tables(cfg))
+            except Exception as e:
+                result = ('error', str(e))
+            try:
+                self.win.after(0, self._loaded, *result)
+            except (tk.TclError, RuntimeError):
+                pass  # 조회하는 사이 창이나 앱이 닫힘
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _loaded(self, kind, payload):
+        if not self.win.winfo_exists():
+            return
+        if kind == 'error':
+            self.status.config(text='테이블 목록 조회에 실패했습니다.', fg='#dc2626')
+            show_copyable_error(self.win, '테이블 목록 조회 실패', payload)
+            return
+        self.items = payload
+        keys = {(schema, table) for schema, table, _ in self.items}
+        # 저장해 둔 테이블이 지금 DB에 없으면(접속 DB 변경, 테이블 삭제) 선택에서 빼고 알린다
+        missing = len(self.checked - keys)
+        self.checked &= keys
+        if missing:
+            self.missing_note = f'  (저장된 선택 중 {missing}개는 이 DB에 없어 저장 시 제외됩니다)'
+        self.save_btn.config(state='normal')
+        self._refill()
+
+    def _schedule_refill(self, *args):
+        # 글자마다 목록을 다시 그리면 테이블이 많은 DB에서 입력이 끊기므로 잠깐 모아서 한 번 그린다
+        if self._refill_job:
+            self.win.after_cancel(self._refill_job)
+        self._refill_job = self.win.after(150, self._refill)
+
+    def _refill(self):
+        self._refill_job = None
+        self.tree.delete(*self.tree.get_children())
+        word = self.find_var.get().strip().lower()
+        only_checked = self.only_checked_var.get()
+        for i, (schema, table, ncols) in enumerate(self.items):
+            key = (schema, table)
+            if only_checked and key not in self.checked:
+                continue
+            if word and word not in f'{schema}.{table}'.lower():
+                continue
+            self.tree.insert('', 'end', iid=str(i), values=(schema, table, ncols),
+                             image=self.img_on if key in self.checked else self.img_off)
+        self._update_status()
+
+    def _toggle(self, iid):
+        schema, table, _ = self.items[int(iid)]
+        key = (schema, table)
+        if key in self.checked:
+            self.checked.discard(key)
+        else:
+            self.checked.add(key)
+        self.tree.item(iid, image=self.img_on if key in self.checked else self.img_off)
+        self._update_status()
+
+    def _set_shown(self, flag):
+        for iid in self.tree.get_children():
+            schema, table, _ = self.items[int(iid)]
+            if flag:
+                self.checked.add((schema, table))
+            else:
+                self.checked.discard((schema, table))
+            self.tree.item(iid, image=self.img_on if flag else self.img_off)
+        self._update_status()
+
+    def _on_click(self, event):
+        if self.tree.identify_region(event.x, event.y) in ('tree', 'cell'):
+            iid = self.tree.identify_row(event.y)
+            if iid:
+                self._toggle(iid)
+
+    def _on_space(self, event):
+        iid = self.tree.focus()
+        if iid:
+            self._toggle(iid)
+        return 'break'  # Treeview 기본 동작(행 선택 토글)을 막는다
+
+    def _update_status(self):
+        if self.checked:
+            text = f'선택 {len(self.checked)}개 / 전체 {len(self.items)}개'
+            color = '#ea580c'
+        else:
+            text = f'선택 없음: 전체 {len(self.items)}개 테이블을 검색합니다'
+            color = '#6b7280'
+        self.status.config(text=text + self.missing_note, fg=color)
+
+    def _save(self):
+        self.db['search_tables'] = [[schema, table] for schema, table, _ in self.items
+                                    if (schema, table) in self.checked]
+        self.on_save()
+        self.win.destroy()
+
+
 # ── 메인 GUI ──────────────────────────────────────────────
 
-class DBSearchApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title(f'DB 전체 데이터 검색  v{VERSION}')
-        self.root.geometry('920x620')
-        self.root.configure(bg='#f0f2f5')
+class SearchTab:
+    """검색 탭 하나. DB 선택, 검색어, 결과를 탭마다 따로 보관한다."""
 
-        self.config = load_config()
+    def __init__(self, app, parent):
+        self.app = app
+        self.root = app.root
+        self.frame = tk.Frame(parent, bg='#f0f2f5')
+
         self.searching = False
         self._stop = False
         self.result_count = 0
         self._current_db_type = 'mssql'
         self._current_search_value = ''
-
-        try:
-            icon_path = resource_path('icon.ico')
-            if os.path.exists(icon_path):
-                self.root.iconbitmap(icon_path)
-        except Exception:
-            pass
+        self.title_override = None
+        self.title_locked = False
 
         self._build_ui()
 
+    @property
+    def config(self):
+        return self.app.config
+
     def _build_ui(self):
         # ── 상단: 검색 영역 ──
-        top = tk.Frame(self.root, bg='#ffffff', padx=12, pady=10)
+        top = tk.Frame(self.frame, bg='#ffffff', padx=12, pady=10)
         top.pack(fill='x', padx=10, pady=(10, 0))
 
         tk.Label(top, text='DB:', bg='#ffffff', font=('Segoe UI', 10)).pack(side='left')
         self.db_var = tk.StringVar()
         self.db_combo = ttk.Combobox(top, textvariable=self.db_var, state='readonly', width=30)
         self.db_combo.pack(side='left', padx=(4, 12))
-        self._refresh_db_list()
+        self.db_combo.bind('<<ComboboxSelected>>', lambda e: self.update_scope_button())
+        self.scope_border, self.scope_btn = bordered_button(top, '고급 설정', self._open_table_select, '#6b7280')
+        self.scope_border.pack(side='left', padx=(0, 12))
+        self.refresh_db_list()
 
         tk.Label(top, text='검색어:', bg='#ffffff', font=('Segoe UI', 10)).pack(side='left')
         self.search_var = tk.StringVar()
         self.search_entry = tk.Entry(top, textvariable=self.search_var, width=30, font=('Segoe UI', 10))
         self.search_entry.pack(side='left', padx=(4, 12))
-        self.search_entry.bind('<Return>', lambda e: self._start_search())
-        self.search_entry.focus_set()
 
         search_border, self.search_btn = bordered_button(
             top, '검색', self._start_search, '#2563eb', bold=True)
@@ -1095,14 +1514,10 @@ class DBSearchApp:
 
         self.stop_border, self.stop_btn = bordered_button(
             top, '중단', self._stop_search, '#dc2626', bold=True, state='disabled')
-        self.stop_border.pack(side='left', padx=(0, 8))
-
-        settings_border, _ = bordered_button(
-            top, '설정', self._open_settings, '#6b7280')
-        settings_border.pack(side='right')
+        self.stop_border.pack(side='left')
 
         # ── 진행률 ──
-        status_frame = tk.Frame(self.root, bg='#f0f2f5')
+        status_frame = tk.Frame(self.frame, bg='#f0f2f5')
         status_frame.pack(fill='x', padx=10, pady=(6, 0))
 
         status_top = tk.Frame(status_frame, bg='#f0f2f5')
@@ -1120,7 +1535,7 @@ class DBSearchApp:
         self.progress.pack(fill='x', pady=(2, 0))
 
         # ── 결과 테이블 ──
-        table_frame = tk.Frame(self.root, bg='#f0f2f5')
+        table_frame = tk.Frame(self.frame, bg='#f0f2f5')
         table_frame.pack(fill='both', expand=True, padx=10, pady=(8, 10))
 
         cols = ('no', 'schema', 'table', 'column', 'count')
@@ -1144,33 +1559,62 @@ class DBSearchApp:
         self.tree.pack(side='left', fill='both', expand=True)
         scrollbar.pack(side='right', fill='y')
 
+        self.tree.tag_configure('flash', background='#bbf7d0')
         self.tree.bind('<Double-1>', self._on_row_dblclick)
         self.tree.bind('<Button-3>', self._on_row_rightclick)
 
         # ── 하단 ──
-        bottom = tk.Frame(self.root, bg='#f0f2f5')
+        bottom = tk.Frame(self.frame, bg='#f0f2f5')
         bottom.pack(fill='x', padx=10, pady=(0, 8))
 
-        tk.Label(bottom, text=f'v{VERSION}  |  더블클릭: 셀 복사  |  우클릭: 쿼리 복사', bg='#f0f2f5',
-                 font=('Segoe UI', 8), fg='#9ca3af').pack(side='left')
         self.count_label = tk.Label(bottom, text='결과: 0건', bg='#f0f2f5',
                                     font=('Segoe UI', 9, 'bold'), fg='#374151', anchor='e')
         self.count_label.pack(side='right')
 
-    def _refresh_db_list(self):
+    def focus(self):
+        self.search_entry.focus_set()
+
+    def tab_title(self, index):
+        return self.title_override or f'검색 {index}'
+
+    def refresh_db_list(self):
         labels = [db['label'] for db in self.config['databases']]
+        current = self.db_var.get()
         self.db_combo['values'] = labels
-        if labels:
+        if current in labels:
+            self.db_var.set(current)
+        elif labels:
             self.db_combo.current(0)
+        else:
+            self.db_var.set('')
+        self.update_scope_button()
 
-    def _open_settings(self):
-        import copy
-        cfg_copy = copy.deepcopy(self.config)
-        SettingsDialog(self.root, cfg_copy, self._on_settings_saved)
+    def _selected_db(self):
+        label = self.db_var.get()
+        return next((c for c in self.config['databases'] if c['label'] == label), None)
 
-    def _on_settings_saved(self, new_config):
-        self.config = new_config
-        self._refresh_db_list()
+    def update_scope_button(self):
+        """고급 설정 버튼에 검색 범위를 표시한다. 테이블을 골라 두었으면 주황색으로 개수를 보인다."""
+        db = self._selected_db()
+        count = len(db.get('search_tables') or []) if db else 0
+        text, color = (f'고급 설정: 테이블 {count}개', '#ea580c') if count else ('고급 설정', '#6b7280')
+        self.scope_btn.config(text=text, fg=color, activeforeground=color)
+        self.scope_border.config(bg=color)
+
+    def _open_table_select(self):
+        db = self._selected_db()
+        if not db:
+            messagebox.showerror('오류', 'DB를 선택하세요')
+            return
+        TableSelectDialog(self.root, db, self.app.on_search_tables_saved)
+
+    def _set_tab_title(self, db_label, search_value):
+        if self.title_locked:
+            return
+        name = db_label.split(']')[-1].strip() or db_label
+        title = f'{name}: {search_value}'
+        self.title_override = title if len(title) <= 24 else title[:22] + '..'
+        self.app.refresh_tab_titles()
 
     def _start_search(self):
         if self.searching:
@@ -1197,6 +1641,7 @@ class DBSearchApp:
         self._current_search_value = search_value
         self.search_btn.config(state='disabled')
         self.stop_btn.config(state='normal')
+        self._set_tab_title(db_label, search_value)
 
         if cfg['type'] == 'mssql':
             search_fn = search_mssql
@@ -1228,6 +1673,8 @@ class DBSearchApp:
         return f'{s}초'
 
     def _update_progress(self, current, total, target, elapsed, eta):
+        if not self.frame.winfo_exists():
+            return
         pct = (current / total) * 100
         self.progress['value'] = pct
         self.status_label.config(text=f'{current}/{total} ({pct:.0f}%) - {target}')
@@ -1237,6 +1684,8 @@ class DBSearchApp:
         self.root.after(0, self._add_result, schema, table, column, count)
 
     def _add_result(self, schema, table, column, count):
+        if not self.frame.winfo_exists():
+            return
         self.result_count += 1
         self.tree.insert('', 'end', values=(self.result_count, schema, table, column, f'{count:,}'))
         self.count_label.config(text=f'결과: {self.result_count}건')
@@ -1257,6 +1706,8 @@ class DBSearchApp:
 
     def _finish(self, msg):
         self.searching = False
+        if not self.frame.winfo_exists():
+            return
         self.search_btn.config(state='normal')
         self.time_label.config(text='')
         self.stop_btn.config(state='disabled')
@@ -1287,20 +1738,70 @@ class DBSearchApp:
         else:
             return f"""SELECT * FROM "{schema}"."{table}" WHERE "{column}"::text LIKE '%{sv}%'"""
 
-    def _copy_to_clipboard(self, text):
+    def _build_count_query(self, row):
+        schema, table, column = row['schema'], row['table'], row['column']
+        sv = self._current_search_value
+        if self._current_db_type == 'mssql':
+            return f"SELECT COUNT(*) FROM [{schema}].[{table}] WHERE [{column}] LIKE N'%{sv}%'"
+        elif self._current_db_type == 'oracle':
+            return f"""SELECT COUNT(*) FROM "{schema}"."{table}" WHERE TO_CHAR("{column}") LIKE '%{sv}%'"""
+        elif self._current_db_type == 'mysql':
+            return f"SELECT COUNT(*) FROM `{schema}`.`{table}` WHERE CAST(`{column}` AS CHAR) LIKE '%{sv}%'"
+        elif self._current_db_type == 'sqlite':
+            return f"""SELECT COUNT(*) FROM "{table}" WHERE CAST("{column}" AS TEXT) LIKE '%{sv}%'"""
+        else:
+            return f"""SELECT COUNT(*) FROM "{schema}"."{table}" WHERE "{column}"::text LIKE '%{sv}%'"""
+
+    def _copy_to_clipboard(self, text, event=None, what='복사됨'):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self.status_label.config(text=f'클립보드 복사됨: {text[:80]}...' if len(text) > 80 else f'클립보드 복사됨: {text}')
+        preview = text if len(text) <= 80 else text[:80] + '...'
+        self.status_label.config(text=f'클립보드 복사됨: {preview}', fg='#059669')
+        self.root.after(1600, self._reset_status_color)
+        self.app.show_toast(what, preview, event)
+
+    def _reset_status_color(self):
+        if self.status_label.winfo_exists():
+            self.status_label.config(fg='#6b7280')
+
+    def _flash_row(self, item):
+        if not item or not self.tree.exists(item):
+            return
+        self.tree.selection_remove(item)
+        self.tree.item(item, tags=('flash',))
+        self.root.after(170, lambda: self._flash_off(item))
+
+    def _flash_off(self, item):
+        if not self.tree.winfo_exists() or not self.tree.exists(item):
+            return
+        self.tree.item(item, tags=())
+        self.tree.selection_set(item)
 
     def _on_row_dblclick(self, event):
-        item = self.tree.identify_row(event.y)
-        col_id = self.tree.identify_column(event.x)
-        if not item or not col_id:
+        row = self._get_row_data(event)
+        if not row:
             return
-        col_idx = int(col_id.replace('#', '')) - 1
-        vals = self.tree.item(item, 'values')
-        if 0 <= col_idx < len(vals):
-            self._copy_to_clipboard(str(vals[col_idx]))
+        item = self.tree.identify_row(event.y)
+        action = self.config['preferences']['dblclick_action']
+
+        if action == 'cell_value':
+            col_id = self.tree.identify_column(event.x)
+            vals = self.tree.item(item, 'values')
+            col_idx = int(col_id.replace('#', '')) - 1 if col_id else -1
+            if not (0 <= col_idx < len(vals)):
+                return
+            text = str(vals[col_idx])
+        elif action == 'count_query':
+            text = self._build_count_query(row)
+        elif action == 'table_name':
+            text = f"{row['schema']}.{row['table']}"
+        elif action == 'column_name':
+            text = row['column']
+        else:
+            text = self._build_query(row)
+
+        self._flash_row(item)
+        self._copy_to_clipboard(text, event, DBLCLICK_LABELS[action])
 
     def _on_row_rightclick(self, event):
         row = self._get_row_data(event)
@@ -1312,29 +1813,382 @@ class DBSearchApp:
         self.tree.selection_set(item)
 
         query = self._build_query(row)
-        sv = self._current_search_value
+        count_q = self._build_count_query(row)
         schema, table, column = row['schema'], row['table'], row['column']
 
         menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label='SELECT 쿼리 복사', command=lambda: self._copy_to_clipboard(query))
+        menu.add_command(label='SELECT 쿼리 복사',
+                         command=lambda: self._copy_to_clipboard(query, event, 'SELECT 쿼리 복사'))
         menu.add_separator()
         menu.add_command(label=f'테이블명 복사: {schema}.{table}',
-                         command=lambda: self._copy_to_clipboard(f'{schema}.{table}'))
+                         command=lambda: self._copy_to_clipboard(f'{schema}.{table}', event, '테이블명 복사'))
         menu.add_command(label=f'컬럼명 복사: {column}',
-                         command=lambda: self._copy_to_clipboard(column))
+                         command=lambda: self._copy_to_clipboard(column, event, '컬럼명 복사'))
         menu.add_separator()
-        if self._current_db_type == 'mssql':
-            count_q = f"SELECT COUNT(*) FROM [{schema}].[{table}] WHERE [{column}] LIKE N'%{sv}%'"
-        elif self._current_db_type == 'oracle':
-            count_q = f"""SELECT COUNT(*) FROM "{schema}"."{table}" WHERE TO_CHAR("{column}") LIKE '%{sv}%'"""
-        elif self._current_db_type == 'mysql':
-            count_q = f"SELECT COUNT(*) FROM `{schema}`.`{table}` WHERE CAST(`{column}` AS CHAR) LIKE '%{sv}%'"
-        elif self._current_db_type == 'sqlite':
-            count_q = f"""SELECT COUNT(*) FROM "{table}" WHERE CAST("{column}" AS TEXT) LIKE '%{sv}%'"""
-        else:
-            count_q = f"""SELECT COUNT(*) FROM "{schema}"."{table}" WHERE "{column}"::text LIKE '%{sv}%'"""
-        menu.add_command(label='COUNT 쿼리 복사', command=lambda: self._copy_to_clipboard(count_q))
+        menu.add_command(label='COUNT 쿼리 복사',
+                         command=lambda: self._copy_to_clipboard(count_q, event, 'COUNT 쿼리 복사'))
         menu.post(event.x_root, event.y_root)
+
+
+class DBSearchApp:
+    """탭 컨테이너. 설정, 단축키, 토스트를 전역으로 관리한다."""
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f'DB 전체 데이터 검색  v{VERSION}')
+        self.root.geometry('960x680')
+        self.root.configure(bg='#f0f2f5')
+
+        _set_app_user_model_id()
+
+        self.config = load_config()
+        self.tabs = []
+        self._toast = None
+        self._switching = False
+        self._bound_keys = []
+        self._tmux_pending = False
+        self._tmux_focus = None
+
+        try:
+            icon_path = resource_path('icon.ico')
+            if os.path.exists(icon_path):
+                self.root.iconbitmap(default=icon_path)
+        except Exception:
+            pass
+
+        self._build_ui()
+        self.add_tab()
+
+    def _build_ui(self):
+        header = tk.Frame(self.root, bg='#f0f2f5')
+        header.pack(fill='x', padx=12, pady=(8, 0))
+
+        settings_border, _ = bordered_button(header, '설정', self._open_settings,
+                                             '#6b7280', bg='#f0f2f5')
+        settings_border.pack(side='right')
+        newtab_border, _ = bordered_button(header, '+ 새 탭', self.add_tab,
+                                           '#2563eb', bg='#f0f2f5')
+        newtab_border.pack(side='right', padx=(0, 6))
+
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(fill='both', expand=True, padx=8, pady=(6, 0))
+        self.plus_frame = tk.Frame(self.nb, bg='#f0f2f5')
+        self.nb.add(self.plus_frame, text='   +   ')
+        self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
+        self.nb.bind('<Button-3>', self._on_tab_rightclick)
+        self.root.bind_all('<Key>', self._on_tmux_key, add='+')
+        self._apply_keybindings()
+
+        bottom = tk.Frame(self.root, bg='#f0f2f5')
+        bottom.pack(fill='x', padx=12, pady=(4, 8))
+        self.hint_label = tk.Label(bottom, text='', bg='#f0f2f5',
+                                   font=('Segoe UI', 8), fg='#9ca3af', anchor='w')
+        self.hint_label.pack(side='left')
+        self._update_hint()
+
+    def _update_hint(self):
+        prefs = self.config['preferences']
+        dbl = DBLCLICK_LABELS[prefs['dblclick_action']]
+        if prefs['tab_keys'] == 'tmux':
+            keys = f"탭: {TMUX_PREFIX_LABELS[prefs['tmux_prefix']]} 후 1~9 / n / p / c / x / 쉼표"
+        else:
+            keys = '탭: Ctrl+Tab 이동, Ctrl+1~9 선택, Ctrl+T 새 탭, Ctrl+W 닫기, 우클릭 이름 변경'
+        run = SEARCH_KEY_LABELS[prefs['search_key']]
+        stop = STOP_KEY_LABELS[prefs['stop_key']]
+        self.hint_label.config(
+            text=f'v{VERSION}  |  검색: {run}, 중단: {stop}  |  더블클릭: {dbl}  |  '
+                 f'우클릭: 복사 메뉴  |  {keys}')
+
+    # ── 탭 관리 ──
+
+    def current_tab(self):
+        cur = self.nb.select()
+        for tab in self.tabs:
+            if str(tab.frame) == cur:
+                return tab
+        return None
+
+    def add_tab(self, select=True):
+        tab = SearchTab(self, self.nb)
+        self._switching = True
+        try:
+            self.nb.insert(len(self.tabs), tab.frame, text='검색')
+            self.tabs.append(tab)
+            self.refresh_tab_titles()
+        finally:
+            self._switching = False
+        if select:
+            self.nb.select(tab.frame)
+            tab.focus()
+        return tab
+
+    def close_tab(self, tab):
+        if tab is None or len(self.tabs) <= 1:
+            return
+        tab._stop = True
+        idx = self.tabs.index(tab)
+        self._switching = True
+        try:
+            self.nb.forget(tab.frame)
+            self.tabs.remove(tab)
+            self.refresh_tab_titles()
+        finally:
+            self._switching = False
+        nxt = self.tabs[min(idx, len(self.tabs) - 1)]
+        self.nb.select(nxt.frame)
+        nxt.focus()
+
+    def refresh_tab_titles(self):
+        for i, tab in enumerate(self.tabs, start=1):
+            self.nb.tab(tab.frame, text=f'  {tab.tab_title(i)}  ')
+
+    def _on_tab_changed(self, event=None):
+        if self._switching:
+            return
+        if self.nb.select() == str(self.plus_frame):
+            self.add_tab()
+            return
+        tab = self.current_tab()
+        if tab:
+            tab.focus()
+
+    def _on_tab_rightclick(self, event):
+        try:
+            idx = self.nb.index(f'@{event.x},{event.y}')
+        except tk.TclError:
+            return
+        if idx >= len(self.tabs):
+            return
+        tab = self.tabs[idx]
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label='새 탭', command=self.add_tab)
+        menu.add_command(label='이름 변경', command=lambda: self.rename_tab(tab))
+        menu.add_separator()
+        menu.add_command(label='이 탭 닫기', command=lambda: self.close_tab(tab),
+                         state='normal' if len(self.tabs) > 1 else 'disabled')
+        menu.post(event.x_root, event.y_root)
+
+    def rename_tab(self, tab):
+        if tab is None:
+            return
+        index = self.tabs.index(tab) + 1
+        name = simpledialog.askstring(
+            '탭 이름 변경', '새 탭 이름 (비우면 자동 이름으로 되돌립니다)',
+            initialvalue=tab.tab_title(index), parent=self.root)
+        if name is None:
+            return
+        name = name.strip()
+        if name:
+            tab.title_override = name
+            tab.title_locked = True
+        else:
+            tab.title_override = None
+            tab.title_locked = False
+        self.refresh_tab_titles()
+
+    # ── 단축키 ──
+
+    def _apply_keybindings(self):
+        for widget, seq in self._bound_keys:
+            try:
+                widget.unbind(seq)
+            except tk.TclError:
+                pass
+        self._bound_keys = []
+
+        def bind(seq, fn, widget=None):
+            target = widget or self.root
+            try:
+                target.bind(seq, fn)
+            except tk.TclError:
+                return
+            self._bound_keys.append((target, seq))
+
+        prefs = self.config['preferences']
+        bind('<Control-t>', lambda e: self._key_add_tab())
+        bind('<Control-w>', lambda e: self._key_close_tab())
+        bind(prefs['search_key'], lambda e: self._key_search())
+        bind(prefs['stop_key'], lambda e: self._key_stop())
+
+        if prefs['tab_keys'] == 'tmux':
+            bind(prefs['tmux_prefix'], self._on_tmux_prefix)
+            # Notebook 기본 Ctrl+Tab 순회 차단
+            bind('<Control-Tab>', lambda e: 'break', self.nb)
+        else:
+            for seq, delta in (('<Control-Tab>', 1),
+                               ('<Control-Shift-Tab>', -1),
+                               ('<Control-ISO_Left_Tab>', -1)):
+                bind(seq, lambda e, d=delta: self._cycle_tab(d))
+                bind(seq, lambda e, d=delta: self._cycle_tab(d), self.nb)
+            for n in range(1, 10):
+                bind(f'<Control-Key-{n}>', lambda e, num=n: self._goto_tab(num))
+
+    def _key_search(self):
+        tab = self.current_tab()
+        if tab:
+            tab._start_search()
+        return 'break'
+
+    def _key_stop(self):
+        tab = self.current_tab()
+        if tab and tab.searching:
+            tab._stop_search()
+            tab.status_label.config(text='중단 요청됨')
+        return 'break'
+
+    def _key_add_tab(self):
+        self.add_tab()
+        return 'break'
+
+    def _key_close_tab(self):
+        self.close_tab(self.current_tab())
+        return 'break'
+
+    def _cycle_tab(self, delta):
+        if not self.tabs:
+            return 'break'
+        cur = self.current_tab()
+        idx = self.tabs.index(cur) if cur in self.tabs else 0
+        nxt = self.tabs[(idx + delta) % len(self.tabs)]
+        self.nb.select(nxt.frame)
+        nxt.focus()
+        return 'break'
+
+    def _goto_tab(self, number):
+        if 1 <= number <= len(self.tabs):
+            tab = self.tabs[number - 1]
+            self.nb.select(tab.frame)
+            tab.focus()
+        return 'break'
+
+    def _on_tmux_prefix(self, event):
+        self._tmux_pending = True
+        self._tmux_focus = self.root.focus_get()
+        self.root.focus_set()
+        label = TMUX_PREFIX_LABELS[self.config['preferences']['tmux_prefix']]
+        self.show_toast(f'{label} 프리픽스 대기',
+                        '1~9 탭 이동, n 다음, p 이전, c 새 탭, x 탭 닫기, 쉼표 이름 변경', timeout=1800)
+        self.root.after(3000, self._clear_tmux_pending)
+        return 'break'
+
+    def _clear_tmux_pending(self):
+        if self._tmux_pending:
+            self._tmux_pending = False
+            self._restore_tmux_focus()
+
+    def _restore_tmux_focus(self):
+        widget = self._tmux_focus
+        self._tmux_focus = None
+        try:
+            if widget is not None and widget.winfo_exists():
+                widget.focus_set()
+        except Exception:
+            pass
+
+    def _on_tmux_key(self, event):
+        if not self._tmux_pending:
+            return
+        if event.keysym in ('Control_L', 'Control_R', 'Shift_L', 'Shift_R', 'Alt_L', 'Alt_R'):
+            return
+        self._tmux_pending = False
+        key = event.keysym
+        handled = True
+        if key.isdigit() and key != '0':
+            self._goto_tab(int(key))
+        elif key in ('n', 'Right'):
+            self._cycle_tab(1)
+        elif key in ('p', 'Left'):
+            self._cycle_tab(-1)
+        elif key == 'c':
+            self.add_tab()
+        elif key == 'x':
+            self.close_tab(self.current_tab())
+        elif key == 'comma':
+            self.rename_tab(self.current_tab())
+        else:
+            handled = False
+        if handled:
+            self._tmux_focus = None
+        else:
+            self._restore_tmux_focus()
+        return 'break'
+
+    # ── 토스트 ──
+
+    def show_toast(self, title, detail, event=None, timeout=1100):
+        if self._toast is not None:
+            try:
+                self._toast.destroy()
+            except tk.TclError:
+                pass
+            self._toast = None
+
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes('-topmost', True)
+        try:
+            win.attributes('-alpha', TOAST_ALPHA)
+        except tk.TclError:
+            pass
+
+        border = tk.Frame(win, bg='#059669')
+        border.pack(fill='both', expand=True)
+        inner = tk.Frame(border, bg='#ecfdf5', padx=12, pady=8)
+        inner.pack(padx=1, pady=1, fill='both', expand=True)
+        tk.Label(inner, text=title, bg='#ecfdf5', fg='#047857',
+                 font=('Segoe UI', 9, 'bold'), anchor='w').pack(anchor='w')
+        tk.Label(inner, text=detail, bg='#ecfdf5', fg='#374151', font=('Segoe UI', 8),
+                 justify='left', wraplength=380, anchor='w').pack(anchor='w')
+
+        win.update_idletasks()
+        w, h = win.winfo_width(), win.winfo_height()
+        if event is not None:
+            x, y = event.x_root + 16, event.y_root + 20
+        else:
+            x = self.root.winfo_rootx() + self.root.winfo_width() - w - 28
+            y = self.root.winfo_rooty() + self.root.winfo_height() - h - 28
+        x = max(0, min(x, win.winfo_screenwidth() - w - 8))
+        y = max(0, min(y, win.winfo_screenheight() - h - 8))
+        win.geometry(f'+{x}+{y}')
+
+        self._toast = win
+        self.root.after(timeout, lambda: self._fade_out(win))
+        return win
+
+    def _fade_out(self, win):
+        if not win.winfo_exists():
+            return
+        try:
+            alpha = float(win.attributes('-alpha')) - 0.07
+        except tk.TclError:
+            win.destroy()
+            return
+        if alpha <= 0.05:
+            if self._toast is win:
+                self._toast = None
+            win.destroy()
+            return
+        win.attributes('-alpha', alpha)
+        win.after(16, lambda: self._fade_out(win))
+
+    # ── 설정 ──
+
+    def _open_settings(self):
+        import copy
+        cfg_copy = copy.deepcopy(self.config)
+        SettingsDialog(self.root, cfg_copy, self._on_settings_saved)
+
+    def _on_settings_saved(self, new_config):
+        self.config = normalize_config(new_config)
+        for tab in self.tabs:
+            tab.refresh_db_list()
+        self._apply_keybindings()
+        self._update_hint()
+
+    def on_search_tables_saved(self):
+        save_config(self.config)
+        for tab in self.tabs:
+            tab.update_scope_button()
 
 
 if __name__ == '__main__':
